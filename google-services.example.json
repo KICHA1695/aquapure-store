@@ -1,0 +1,6 @@
+{
+  "_comment": "Placeholder. Download the real file from Firebase Console > Project settings > Your apps > Android (package com.califnco.waterpurifier) and save it as google-services.json next to this file. It is git-ignored.",
+  "project_info": { "project_number": "000000000000", "project_id": "your-project-id", "storage_bucket": "your-project-id.firebasestorage.app" },
+  "client": [],
+  "configuration_version": "1"
+}

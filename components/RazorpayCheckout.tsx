@@ -20,7 +20,7 @@ export function RazorpayCheckout({ amount, email, phone, onComplete }: Props) {
     const safePhone = safe(phone);
     return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>
     <script src="https://checkout.razorpay.com/v1/checkout.js" onerror="window.ReactNativeWebView.postMessage('cancel')"></script><script>
-      const options={key:${JSON.stringify(key)},amount:${Math.round(amount * 100)},currency:'INR',name:'AquaPure',description:'Water purifier order',prefill:{email:${safeEmail},contact:${safePhone}},
+      const options={key:${JSON.stringify(key)},amount:${Math.round(amount * 100)},currency:'INR',name:'AquaPure',description:'Water purifier order (TEST MODE)',theme:{color:'#087f8c'},prefill:{email:${safeEmail},contact:${safePhone}},
       handler:function(r){window.ReactNativeWebView.postMessage('success:'+r.razorpay_payment_id)},
       modal:{ondismiss:function(){window.ReactNativeWebView.postMessage('cancel')} }};
       const checkout=new Razorpay(options);checkout.open();

@@ -1,0 +1,87 @@
+rules_version = '2';
+
+// Rules for the AquaPure app + admin panel. Paste into Firebase console > Firestore > Rules > Publish
+// (or `firebase deploy --only firestore:rules`). Admins (users/<uid>.role == "Admin") can read/write everything the
+// admin panel needs: orders, dealers, service requests, products. Clients can never write socialPosts (n8n does, via a
+// service account that bypasses rules).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isSelf(uid) { return signedIn() && request.auth.uid == uid; }
+    // Roles are stored as "Admin", but older records may be lowercase.
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role.lower() == 'admin';
+    }
+
+    match /users/{uid} {
+      allow read: if isSelf(uid) || isAdmin();
+
+      // Sign-up: a new account may only be a Customer, or a Dealer that starts as "pending".
+      allow create: if isSelf(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'name', 'phone', 'role', 'dealerStatus', 'referralCode', 'referredBy', 'expoPushToken', 'marketingOptIn'])
+        && request.resource.data.role in ['Customer', 'Dealer']
+        && (request.resource.data.role == 'Dealer'
+            ? request.resource.data.dealerStatus == 'pending'
+            : !('dealerStatus' in request.resource.data))
+        && (!('marketingOptIn' in request.resource.data) || request.resource.data.marketingOptIn is bool);
+
+      // Users may change only these fields on their own document. role and dealerStatus are NOT in the list.
+      allow update: if (isSelf(uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'expoPushToken', 'referralCode', 'marketingOptIn'])  // >>> NEW <<< marketingOptIn
+          && (!('marketingOptIn' in request.resource.data.diff(resource.data).affectedKeys()) || request.resource.data.marketingOptIn is bool))
+        || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // Referral codes: readable before sign-up (by exact code only), claimed once by their owner.
+    match /referralCodes/{code} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // The catalogue is loaded before sign-in. Only admins change it.
+    match /products/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // A dealer may only order once approved, and a new order always starts as "Pending" (only admins change status).
+    function dealerOk() {
+      let u = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return u.role.lower() != 'dealer' || u.dealerStatus == 'approved';
+    }
+
+    match /orders/{id} {
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'Pending' && dealerOk();
+      allow read: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+
+    match /serviceRequests/{id} {
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow read: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+
+    // >>> NEW <<< Instagram posts written by n8n. The n8n service account bypasses these rules,
+    // so clients are never allowed to write. Fields: productId, productName, caption, hashtags[], imageUrl,
+    // igMediaId, permalink, postedAt, source, usedFallbackCaption.
+    // The app asks for orderBy(postedAt, desc) + limit(1): a single-field query, no composite index needed.
+    match /socialPosts/{postId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

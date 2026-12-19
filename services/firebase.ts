@@ -1,104 +1,108 @@
-import { initializeApp, getApps } from "firebase/app";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { getApps, initializeApp } from "firebase/app";
+import * as FirebaseAuth from "firebase/auth";
+import { createUserWithEmailAndPassword, deleteUser, getAuth, signInWithEmailAndPassword, signOut, updateProfile } from "firebase/auth";
 import {
-  createUserWithEmailAndPassword,
-  deleteUser,
-  getAuth,
-  signInWithEmailAndPassword,
-  signOut,
-  updateProfile
-} from "firebase/auth";
-import {
-  addDoc,
-  collection,
-  doc,
-  getDocs,
-  getDoc,
-  getFirestore,
-  onSnapshot,
-  orderBy,
-  query,
-  setDoc,
-  updateDoc,
-  where,
-  type Unsubscribe
+  addDoc, collection, doc, getDoc, getDocs, getFirestore, limit, onSnapshot, orderBy, query, setDoc, updateDoc, where, type Unsubscribe
 } from "firebase/firestore";
+import { Platform } from "react-native";
 import { env } from "../constants/env";
 import { products, type Product } from "../constants/products";
 
-export const firebaseReady = Object.values(env.firebase).every(Boolean);
-const app = firebaseReady
-  ? getApps()[0] ?? initializeApp(env.firebase)
-  : null;
-export const auth = app ? getAuth(app) : null;
-export const db = app ? getFirestore(app) : null;
+export type Role = "Customer" | "Dealer" | "Admin";
+export type DealerStatus = "pending" | "approved" | "rejected";
 
 export type UserProfile = {
-  uid: string;
-  email: string;
-  name: string;
-  phone: string;
-  role: "customer" | "dealer" | "admin";
-  dealerStatus?: "pending" | "approved" | "rejected";
-  expoPushToken?: string;
+  uid: string; email: string; name: string; phone: string;
+  role: Role; dealerStatus?: DealerStatus; expoPushToken?: string;
+  referralCode?: string; referredBy?: string; marketingOptIn?: boolean;
 };
-
+export type OrderItem = { productId: string; name: string; quantity: number; price: number };
 export type StoreOrder = {
-  id: string;
-  userId: string;
-  userName: string;
-  userEmail: string;
-  phone: string;
-  items: Array<{ productId: string; name: string; quantity: number; price: number }>;
-  total: number;
-  address: string;
-  status: string;
-  createdAt: string;
-  paymentStatus?: string;
-  paymentId?: string;
+  id: string; userId: string; userName: string; userEmail: string; phone: string; items: OrderItem[];
+  total: number; address: string; status: string; createdAt: string; paymentStatus?: string; paymentId?: string;
+  placedByRole?: Role;
 };
+/** Written by the n8n Instagram workflow (clients can only read it). The price is never stored: the app shows the live one. */
+export type SocialPost = {
+  id: string; productId: string; productName: string; caption: string; hashtags: string[]; imageUrl: string;
+  igMediaId: string; permalink: string; postedAt: string; source: string; usedFallbackCaption: boolean;
+};
+export type ServiceRequest = { id: string; userId: string; userName: string; phone: string; type: string; date: string; address: string; status: string; createdAt: string };
 
-// Demo records stay in memory and reset on reload when Firebase is not configured.
+/** Accepts legacy lowercase roles ("dealer") and returns the canonical "Dealer". */
+export function normalizeRole(role: string | undefined): Role {
+  const r = (role ?? "").toLowerCase();
+  return r === "admin" ? "Admin" : r === "dealer" ? "Dealer" : "Customer";
+}
+const toProfile = (data: Record<string, unknown>): UserProfile => ({ ...(data as UserProfile), role: normalizeRole(data.role as string) });
+
+export const firebaseReady = Object.values(env.firebase).every(Boolean);
+const app = firebaseReady ? getApps()[0] ?? initializeApp(env.firebase) : null;
+
+function buildAuth() {
+  if (!app) return null;
+  if (Platform.OS === "web") return getAuth(app);
+  // Keep native sessions between launches. getReactNativePersistence only exists in the react-native build of firebase/auth.
+  const rnPersistence = (FirebaseAuth as unknown as { getReactNativePersistence?: (s: typeof AsyncStorage) => FirebaseAuth.Persistence }).getReactNativePersistence;
+  try {
+    return rnPersistence ? FirebaseAuth.initializeAuth(app, { persistence: rnPersistence(AsyncStorage) }) : getAuth(app);
+  } catch {
+    return getAuth(app); // already initialised (fast refresh)
+  }
+}
+export const auth = buildAuth();
+export const db = app ? getFirestore(app) : null;
+
+// ---------- demo mode (no Firebase env): in-memory data for UI work ----------
 const mockOrders: StoreOrder[] = [];
-const mockServices: Array<Record<string, string>> = [];
+const mockServices: ServiceRequest[] = [];
 const mockUsers: UserProfile[] = [];
-const orderListeners = new Set<(orders: StoreOrder[]) => void>();
-const dealerListeners = new Set<(users: UserProfile[]) => void>();
-const serviceListeners = new Set<(rows: Array<Record<string, string>>) => void>();
-const profileListeners = new Map<string, Set<(user: UserProfile) => void>>();
+const orderListeners = new Set<() => void>();
+const serviceListeners = new Set<() => void>();
+const notifyMock = () => { orderListeners.forEach((l) => l()); serviceListeners.forEach((l) => l()); };
 
-function publishMockData() {
-  const recentOrders = [...mockOrders].reverse();
-  const dealerRows = mockUsers.filter((user) => user.role === "dealer");
-  const recentServices = [...mockServices].reverse();
-  mockUsers.forEach((user) => {
-    profileListeners.get(user.uid)?.forEach((listener) => listener({ ...user }));
-  });
-  orderListeners.forEach((listener) => listener(recentOrders));
-  dealerListeners.forEach((listener) => listener(dealerRows));
-  serviceListeners.forEach((listener) => listener(recentServices));
+// ---------- referral codes ----------
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function makeReferralCode(name: string) {
+  const prefix = (name.replace(/[^a-z]/gi, "").toUpperCase() + "AQUA").slice(0, 3);
+  let suffix = "";
+  for (let i = 0; i < 4; i++) suffix += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
+  return `${prefix}${suffix}`;
 }
 
-export async function register(email: string, password: string, name: string, phone: string, role: "customer" | "dealer") {
+export async function register(email: string, password: string, name: string, phone: string, role: "Customer" | "Dealer", referral = ""): Promise<UserProfile> {
+  const refCode = referral.trim().toUpperCase();
   if (!auth || !db) {
-    if (mockUsers.some((item) => item.email.toLowerCase() === email.toLowerCase())) {
-      throw new Error("This email is already registered. Sign in instead.");
-    }
-    const user: UserProfile = {
-      uid: `mock-${Date.now()}`, email, name, phone, role,
-      ...(role === "dealer" ? { dealerStatus: "pending" as const } : {})
-    };
+    if (mockUsers.some((u) => u.email.toLowerCase() === email.toLowerCase())) throw new Error("This email is already registered. Sign in instead.");
+    // Demo mode auto-approves dealers so the wholesale UI can be explored without an admin panel.
+    const user: UserProfile = { uid: `mock-${Date.now()}`, email, name, phone, role, referralCode: makeReferralCode(name), ...(role === "Dealer" ? { dealerStatus: "approved" as const } : {}) };
     mockUsers.push(user);
-    publishMockData();
     return { ...user };
   }
+  let referredBy: string | undefined;
+  if (refCode) {
+    const snap = await getDoc(doc(db, "referralCodes", refCode)); // public read, works before sign-up
+    if (!snap.exists()) throw new Error("That referral code was not found.");
+    referredBy = snap.data().uid as string;
+  }
   const credential = await createUserWithEmailAndPassword(auth, email, password);
+  let referralCode = makeReferralCode(name);
   const profile: UserProfile = {
-    uid: credential.user.uid, email, name, phone, role,
-    ...(role === "dealer" ? { dealerStatus: "pending" } : {})
+    uid: credential.user.uid, email, name, phone, role, referralCode,
+    ...(role === "Dealer" ? { dealerStatus: "pending" as const } : {}),
+    ...(referredBy ? { referredBy } : {})
   };
   try {
     await updateProfile(credential.user, { displayName: name });
     await setDoc(doc(db, "users", profile.uid), profile);
+    // Claim the code; on the (unlikely) collision, retry with a new suffix.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const ref = doc(db, "referralCodes", referralCode);
+      if (!(await getDoc(ref)).exists()) { await setDoc(ref, { uid: profile.uid, createdAt: new Date().toISOString() }); break; }
+      referralCode = makeReferralCode(name);
+    }
+    if (referralCode !== profile.referralCode) { profile.referralCode = referralCode; await updateDoc(doc(db, "users", profile.uid), { referralCode }); }
   } catch (error) {
     // Without a profile the account is unusable and the email stays taken, so remove it.
     await deleteUser(credential.user).catch(() => undefined);
@@ -110,173 +114,108 @@ export async function register(email: string, password: string, name: string, ph
 export async function login(email: string, password: string): Promise<UserProfile> {
   if (!auth || !db) {
     if (!email || !password) throw new Error("Enter your email and password.");
-    if (email.toLowerCase() === "admin@aquapure.demo") {
-      return { uid: "mock-admin", email, name: "AquaPure Admin", phone: "", role: "admin" };
-    }
-    const found = mockUsers.find((user) => user.email.toLowerCase() === email.toLowerCase());
+    const found = mockUsers.find((u) => u.email.toLowerCase() === email.toLowerCase());
     if (found) return { ...found };
-    return { uid: `mock-${email.toLowerCase()}`, email, name: email.split("@")[0], phone: "", role: "customer" };
+    return { uid: `mock-${email.toLowerCase()}`, email, name: email.split("@")[0], phone: "", role: "Customer", referralCode: makeReferralCode(email) };
   }
   const credential = await signInWithEmailAndPassword(auth, email, password);
   const snapshot = await getDoc(doc(db, "users", credential.user.uid));
-  if (!snapshot.exists()) {
-    await signOut(auth);
-    throw new Error("Your account profile was not found.");
-  }
-  return snapshot.data() as UserProfile;
+  if (!snapshot.exists()) { await signOut(auth); throw new Error("Your account profile was not found."); }
+  return toProfile(snapshot.data());
 }
 
-// Returns the profile of a session Firebase kept from last time (web reloads).
 export async function restoreSession(): Promise<UserProfile | null> {
   if (!auth || !db) return null;
   await auth.authStateReady();
   if (!auth.currentUser) return null;
   const snapshot = await getDoc(doc(db, "users", auth.currentUser.uid));
-  return snapshot.exists() ? snapshot.data() as UserProfile : null;
+  return snapshot.exists() ? toProfile(snapshot.data()) : null;
 }
 
-export async function logout() {
-  if (auth) await signOut(auth);
-}
+export async function logout() { if (auth) await signOut(auth); }
 
+/** Live profile (used so a pending dealer is let in the moment an admin approves them). */
 export function watchProfile(uid: string, callback: (user: UserProfile) => void, onError: (message: string) => void): Unsubscribe {
-  if (!db) {
-    const listeners = profileListeners.get(uid) ?? new Set<(user: UserProfile) => void>();
-    listeners.add(callback);
-    profileListeners.set(uid, listeners);
-    const user = mockUsers.find((item) => item.uid === uid);
-    if (user) callback({ ...user });
-    return () => {
-      listeners.delete(callback);
-      if (listeners.size === 0) profileListeners.delete(uid);
-    };
-  }
-  return onSnapshot(doc(db, "users", uid), (snapshot) => {
-    if (snapshot.exists()) callback(snapshot.data() as UserProfile);
-  }, (error) => onError(error.message));
+  if (!db) return () => undefined;
+  return onSnapshot(doc(db, "users", uid), (s) => { if (s.exists()) callback(toProfile(s.data())); }, (e) => onError(e.message));
 }
 
-export function watchOrders(callback: (orders: StoreOrder[]) => void, onError: (message: string) => void, userId?: string): Unsubscribe {
+export function watchOrders(userId: string, callback: (orders: StoreOrder[]) => void, onError: (message: string) => void): Unsubscribe {
   if (!db) {
-    const listener = (rows: StoreOrder[]) => callback(userId ? rows.filter((order) => order.userId === userId) : rows);
-    orderListeners.add(listener);
-    listener([...mockOrders].reverse());
-    return () => { orderListeners.delete(listener); };
+    const push = () => callback(mockOrders.filter((o) => o.userId === userId));
+    orderListeners.add(push); push();
+    return () => { orderListeners.delete(push); };
   }
-  const constraints = userId
-    // Sorted below: where + orderBy would need a composite index.
-    ? query(collection(db, "orders"), where("userId", "==", userId))
-    : query(collection(db, "orders"), orderBy("createdAt", "desc"));
-  return onSnapshot(constraints, (snapshot) => {
-    const rows = snapshot.docs.map((item) => ({ ...item.data(), id: item.id } as StoreOrder));
+  // Sorted client-side: where + orderBy would require a composite index.
+  return onSnapshot(query(collection(db, "orders"), where("userId", "==", userId)), (s) => {
+    const rows = s.docs.map((d) => ({ ...d.data(), id: d.id } as StoreOrder));
     callback(rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-  }, (error) => onError(error.message));
+  }, (e) => onError(e.message));
 }
 
-export function watchDealers(callback: (users: UserProfile[]) => void, onError: (message: string) => void): Unsubscribe {
+export function watchMyServices(userId: string, callback: (rows: ServiceRequest[]) => void, onError: (message: string) => void): Unsubscribe {
   if (!db) {
-    dealerListeners.add(callback);
-    callback(mockUsers.filter((user) => user.role === "dealer"));
-    return () => { dealerListeners.delete(callback); };
+    const push = () => callback(mockServices.filter((r) => r.userId === userId));
+    serviceListeners.add(push); push();
+    return () => { serviceListeners.delete(push); };
   }
-  return onSnapshot(query(collection(db, "users"), where("role", "==", "dealer")), (snapshot) => {
-    callback(snapshot.docs.map((item) => item.data() as UserProfile));
-  }, (error) => onError(error.message));
+  return onSnapshot(query(collection(db, "serviceRequests"), where("userId", "==", userId)), (s) => {
+    const rows = s.docs.map((d) => ({ ...d.data(), id: d.id } as ServiceRequest));
+    callback(rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  }, (e) => onError(e.message));
 }
 
-export function watchServices(callback: (rows: Array<Record<string, string>>) => void, onError: (message: string) => void): Unsubscribe {
-  if (!db) {
-    serviceListeners.add(callback);
-    callback([...mockServices].reverse());
-    return () => { serviceListeners.delete(callback); };
-  }
-  return onSnapshot(query(collection(db, "serviceRequests"), orderBy("createdAt", "desc")), (snapshot) => {
-    callback(snapshot.docs.map((item) => ({ id: item.id, ...item.data() } as Record<string, string>)));
-  }, (error) => onError(error.message));
-}
-
-export async function createOrder(order: Omit<StoreOrder, "id">) {
-  if (!db) {
-    const saved = { ...order, id: `AP-${Date.now()}` };
-    mockOrders.unshift(saved);
-    publishMockData();
-    return saved;
-  }
+export async function createOrder(order: Omit<StoreOrder, "id">): Promise<StoreOrder> {
+  if (!db) { const saved = { ...order, id: `AP-${Date.now()}` }; mockOrders.unshift(saved); notifyMock(); return saved; }
   const reference = await addDoc(collection(db, "orders"), order);
   return { ...order, id: reference.id };
 }
 
-export async function createServiceRequest(request: Record<string, string>) {
-  if (!db) {
-    mockServices.unshift({ ...request, id: `SR-${Date.now()}` });
-    publishMockData();
-    return;
-  }
+export async function createServiceRequest(request: Omit<ServiceRequest, "id">) {
+  if (!db) { mockServices.unshift({ ...request, id: `SR-${Date.now()}` }); notifyMock(); return; }
   await addDoc(collection(db, "serviceRequests"), request);
 }
 
-export async function updateOrderStatus(order: StoreOrder, status: string) {
-  if (!db) {
-    const target = mockOrders.find((row) => row.id === order.id);
-    if (target) target.status = status;
-    publishMockData();
-    return;
-  }
-  await updateDoc(doc(db, "orders", order.id), { status });
-}
-
-export async function updateDealerStatus(uid: string, status: "approved" | "rejected") {
-  if (!db) {
-    const target = mockUsers.find((user) => user.uid === uid);
-    if (target) target.dealerStatus = status;
-    publishMockData();
-    return;
-  }
-  await updateDoc(doc(db, "users", uid), { dealerStatus: status });
-}
-
-export async function updateServiceStatus(id: string, status: string) {
-  if (!db) {
-    const target = mockServices.find((row) => row.id === id);
-    if (target) target.status = status;
-    publishMockData();
-    return;
-  }
-  await updateDoc(doc(db, "serviceRequests", id), { status });
-}
-
-export async function savePushToken(uid: string, token: string) {
-  if (db) await updateDoc(doc(db, "users", uid), { expoPushToken: token });
-}
+export async function savePushToken(uid: string, token: string) { if (db) await updateDoc(doc(db, "users", uid), { expoPushToken: token }); }
 
 export async function saveProfile(uid: string, name: string, phone: string) {
-  if (!db) {
-    const user = mockUsers.find((item) => item.uid === uid);
-    if (user) {
-      user.name = name;
-      user.phone = phone;
-      publishMockData();
-    }
-    return;
-  }
+  if (!db) { const u = mockUsers.find((x) => x.uid === uid); if (u) { u.name = name; u.phone = phone; } return; }
   await updateDoc(doc(db, "users", uid), { name, phone });
-}
-
-export async function notifyCustomer(uid: string, title: string, body: string) {
-  if (!db) return;
-  const user = await getDoc(doc(db, "users", uid));
-  const token = user.data()?.expoPushToken;
-  if (!token) return;
-  const response = await fetch("https://exp.host/--/api/v2/push/send", {
-    method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({ to: token, sound: "default", title, body })
-  });
-  if (!response.ok) throw new Error(`Push notification failed (${response.status}).`);
 }
 
 export async function loadProducts(): Promise<Product[]> {
   if (!db) return products;
   const snapshot = await getDocs(collection(db, "products"));
-  return snapshot.empty ? products : snapshot.docs.map((item) => item.data() as Product);
+  if (snapshot.empty) return products;
+  // Firestore may lag the bundled catalogue (e.g. before the first seed): fall back to bundled images per product.
+  const byId = new Map(products.map((p) => [p.id, p]));
+  return snapshot.docs.map((d) => { const data = d.data() as Product; return { ...byId.get(data.id), ...data } as Product; });
+}
+
+const text = (v: unknown) => (typeof v === "string" ? v : "");
+
+/**
+ * Live newest Instagram post (orderBy postedAt desc, limit 1: a single-field query, no composite index).
+ * This feature is optional, so a failure is reported to onError and the caller simply shows nothing.
+ * Demo mode (no Firebase) reports "no post".
+ */
+export function watchLatestPost(onData: (post: SocialPost | null) => void, onError: (error: unknown) => void): Unsubscribe {
+  if (!db) { onData(null); return () => undefined; }
+  return onSnapshot(query(collection(db, "socialPosts"), orderBy("postedAt", "desc"), limit(1)), (s) => {
+    const d = s.docs[0];
+    if (!d) return onData(null);
+    const x = d.data();
+    if (!text(x.productId)) return onData(null);
+    onData({
+      id: d.id, productId: text(x.productId), productName: text(x.productName), caption: text(x.caption),
+      hashtags: Array.isArray(x.hashtags) ? x.hashtags.filter((t): t is string => typeof t === "string") : [],
+      imageUrl: text(x.imageUrl), igMediaId: text(x.igMediaId), permalink: text(x.permalink), postedAt: text(x.postedAt),
+      source: text(x.source), usedFallbackCaption: x.usedFallbackCaption === true
+    });
+  }, onError);
+}
+
+export async function setMarketingOptIn(uid: string, value: boolean) {
+  if (!db) { const u = mockUsers.find((x) => x.uid === uid); if (u) u.marketingOptIn = value; return; }
+  await updateDoc(doc(db, "users", uid), { marketingOptIn: value });
 }
